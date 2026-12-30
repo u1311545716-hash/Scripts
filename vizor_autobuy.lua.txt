@@ -1,0 +1,1389 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local me = Players.LocalPlayer
+
+local RUN_SPEED = 26 -- WalkSpeed on foot only (when the broom cannot be mounted); 0 keeps the game's own speed
+local BROOM_WORDS = { "witch", "broom" } -- all must appear in the tool's name or tooltip (from your screenshot, assumed)
+local BROOM_SPEED = 150 -- studs/s while flying with the broom. Uncalibrated; nil = the game's own speed. If the game pulls you back, lower it
+local BROOM_MOUNT_SECONDS = 4.5 -- gives up mounting after this long (value from the other script)
+local BROOM_DEFAULT_MULTIPLIER = 1.65 -- the other script's value for Witch's Broom; used only when BROOM_SPEED is nil and the tool has no speed attribute
+local BUY_TIMEOUT = 6 -- seconds of pressing before giving up
+local NEAR_RADIUS = 20 -- studs; a player this close gets the admin commands (uncalibrated)
+local ADMIN_COMMAND_DELAY = 1 -- seconds from one admin command to the next
+local ADMIN_SKIP = { "control" } -- commands whose name contains one of these are never used
+local CRUISE_HEIGHT = 30 -- studs above the target while it is still far away (uncalibrated)
+local CRUISE_DISTANCE = 45 -- horizontal studs; closer than this the broom goes down to the target
+local AVOID_RADIUS = 3 -- studs of free room the broom needs around it
+local AVOID_SECONDS = 0.3 -- keeps a chosen detour this long so it does not flicker between sides
+local endGuard -- stops defending and hitting without touching the switches; assigned below the buttons
+local guarding = false -- true once the target is bought; admin and hitting only work then
+local TEAM_NAME = nil -- players on this team are left alone
+local FRIENDS = {} -- usernames to leave alone, e.g. { ["Username"] = true }
+local GUMMY_WORDS = { "gummy", "bear" } -- all must appear in the tool's name or tooltip (assumed)
+local HIT_INTERVAL = 0.15 -- seconds between swings; the tool's own cooldown still applies
+local SUFFIXES = { [""] = 1, K = 1e3, M = 1e6, B = 1e9, T = 1e12, QA = 1e15, QI = 1e18, SX = 1e21, SP = 1e24 }
+local target: ProximityPrompt? = nil -- the prompt Fly is going for
+local flyId = 0
+local mountedBy = nil -- id of the Fly run that mounted the broom
+local flightSpeed = 0 -- studs/s of the current broom flight
+local BUY_WORDS = { "buy", "purchase" } -- words in the buy button text (not verified)
+-- Hold time set on buy prompts, client side. 0 = the prompt fires the instant it is pressed.
+-- Was 0.1. Not verified in the game: if buying stops working with 0, set it back to 0.1.
+local BUY_HOLD_SECONDS = 0
+local PRESSES_PER_BUY = 1000
+local PRESSES_PER_FRAME = 20 -- lower this if the game lags
+local SCAN_SECONDS = 0.5 -- how often Brainrot models are looked up
+local FLY_TIMEOUT = 30 -- seconds before Fly gives up on reaching the target
+local MAX_BRAINROT_SIZE = 30 -- studs; bigger models are treated as map, not a Brainrot (assumed)
+local farming, antiRagdoll = false, false
+local prompts, connections = {}, {}
+local promptSignals = {} -- [prompt] = its Enabled/ActionText connections
+local busy, brainrots, originalCollide = {}, {}, setmetatable({}, { __mode = "k" })
+local originalHold = setmetatable({}, { __mode = "k" })
+
+local function character()
+    local model = me.Character
+    local root = model and model:FindFirstChild("HumanoidRootPart")
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    if root and humanoid and humanoid.Health > 0 then return root, humanoid end
+    return nil
+end
+
+local function promptPosition(prompt): Vector3?
+    local part = prompt.Parent
+    if not part then return nil end
+    if part:IsA("BasePart") then return part.Position end
+    if part:IsA("Attachment") then return part.WorldPosition end
+    if part:IsA("Model") then return part:GetPivot().Position end
+    return nil
+end
+
+local function isBuyPrompt(prompt): boolean
+    local text = prompt.ActionText:lower()
+    for _, word in BUY_WORDS do
+        if text:find(word, 1, true) then return true end
+    end
+    return false
+end
+
+-- Shortens one buy prompt's hold right now; the original value is kept once so it can be restored.
+local function speedUpPrompt(prompt)
+    if prompt.HoldDuration > BUY_HOLD_SECONDS and isBuyPrompt(prompt) then
+        if originalHold[prompt] == nil then originalHold[prompt] = prompt.HoldDuration end
+        prompt.HoldDuration = BUY_HOLD_SECONDS
+    end
+end
+
+local function speedUpBuyPrompts()
+    for prompt in prompts do
+        speedUpPrompt(prompt)
+    end
+end
+
+local function restoreHoldDurations()
+    for prompt, seconds in originalHold do
+        prompt.HoldDuration = seconds
+    end
+    table.clear(originalHold)
+end
+
+local RAGDOLL_STATES = { Enum.HumanoidStateType.Ragdoll, Enum.HumanoidStateType.FallingDown,
+    Enum.HumanoidStateType.Physics }
+
+local function setRagdoll(blocked: boolean)
+    local _, humanoid = character()
+    if not humanoid then return end
+    for _, state in RAGDOLL_STATES do
+        humanoid:SetStateEnabled(state, not blocked)
+    end
+end
+
+-- Disabled joints and active ball sockets on the body. Accessories and tools are left out.
+local normalJoints = setmetatable({}, { __mode = "k" }) -- joints already like this on a standing character
+
+local function ragdollParts()
+    local motors, sockets = {}, {}
+    for _, item in me.Character:GetDescendants() do
+        if item:FindFirstAncestorOfClass("Accessory") or item:FindFirstAncestorOfClass("Tool") then continue end
+        if normalJoints[item] then continue end
+        if item:IsA("Motor6D") and not item.Enabled then
+            table.insert(motors, item)
+        elseif item:IsA("BallSocketConstraint") and item.Enabled then
+            table.insert(sockets, item)
+        end
+    end
+    return motors, sockets
+end
+
+local function rememberJoints()
+    table.clear(normalJoints)
+    if not character() then return end
+    local motors, sockets = ragdollParts()
+    for _, list in { motors, sockets } do
+        for _, joint in list do normalJoints[joint] = true end
+    end
+end
+rememberJoints()
+
+local function isDown(): boolean
+    local root, humanoid = character()
+    if not root then return false end
+    local state = humanoid:GetState()
+    if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.FallingDown then return true end
+    -- the broom flight may use PlatformStand or Physics itself, so these only count on foot
+    if not root:FindFirstChild("FlightPower")
+        and (state == Enum.HumanoidStateType.Physics or humanoid.PlatformStand) then
+        return true
+    end
+    local motors, sockets = ragdollParts()
+    return #motors > 0 or #sockets > 0
+end
+
+local reportedRagdoll = false
+local lastWalkSpeed = 16
+
+local FORCE_CLASSES = { "BodyVelocity", "BodyForce", "BodyThrust", "BodyPosition", "BodyAngularVelocity",
+    "LinearVelocity", "VectorForce", "AngularVelocity", "AlignPosition", "LineForce", "Torque" }
+local OWN_MOVERS = { FlightHold = true, FlightPower = true, FlightSpin = true }
+
+local function isForce(item: Instance): boolean
+    for _, class in FORCE_CLASSES do
+        if item:IsA(class) then return true end
+    end
+    return false
+end
+
+-- Cuts a knockback before it moves the character: removes pushing forces and caps the velocity.
+local function shield()
+    local root, humanoid = character()
+    if not root then return end
+    local flying = root:FindFirstChild("FlightPower") ~= nil
+    for _, item in me.Character:GetDescendants() do
+        if not OWN_MOVERS[item.Name] and isForce(item)
+            and not item:FindFirstAncestorOfClass("Tool") and not item:FindFirstAncestorOfClass("Accessory") then
+            item:Destroy()
+        end
+    end
+    if humanoid.WalkSpeed > 0 then
+        lastWalkSpeed = humanoid.WalkSpeed
+    else
+        humanoid.WalkSpeed = lastWalkSpeed
+    end
+    root.AssemblyAngularVelocity = Vector3.zero
+    local velocity = root.AssemblyLinearVelocity
+    if flying then
+        -- a flight the script did not start has an unknown speed, so it is left alone
+        if mountedBy and velocity.Magnitude > flightSpeed * 1.2 then
+            root.AssemblyLinearVelocity = velocity.Unit * flightSpeed
+        end
+        return
+    end
+    local jump = if humanoid.UseJumpPower then humanoid.JumpPower
+        else math.sqrt(2 * workspace.Gravity * humanoid.JumpHeight)
+    local flat = Vector3.new(velocity.X, 0, velocity.Z)
+    local limit = humanoid.WalkSpeed + 6
+    local tooFast = flat.Magnitude > limit
+    if tooFast or velocity.Y > jump + 8 then
+        if tooFast then flat = humanoid.MoveDirection * humanoid.WalkSpeed end
+        root.AssemblyLinearVelocity = Vector3.new(flat.X, math.min(velocity.Y, 0), flat.Z)
+    end
+end
+
+local function recover()
+    setRagdoll(true)
+    if not isDown() then return end
+    local root, humanoid = character()
+    local motors, sockets = ragdollParts()
+    if not reportedRagdoll then
+        reportedRagdoll = true
+        for _, source in { me :: Instance, me.Character :: Instance, humanoid :: Instance } do
+            for name, value in source:GetAttributes() do
+                print("[vizor] attribute", source.ClassName, name, tostring(value))
+            end
+        end
+        warn(string.format("[vizor] ragdoll seen: state=%s platformStand=%s motorsOff=%d ballSockets=%d",
+            humanoid:GetState().Name, tostring(humanoid.PlatformStand), #motors, #sockets))
+    end
+    for _, motor in motors do motor.Enabled = true end
+    for _, socket in sockets do socket.Enabled = false end
+    humanoid.PlatformStand = false
+    humanoid.Sit = false
+    humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+    root.AssemblyAngularVelocity = Vector3.zero
+    workspace.CurrentCamera.CameraSubject = humanoid
+    pcall(function()
+        local module = require(me:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule", 1) :: any) :: any
+        module:GetControls():Enable()
+    end)
+end
+
+
+local ok, hidden = pcall(function() return gethui() end)
+local guiParent = ok and hidden or me:WaitForChild("PlayerGui")
+for _, name in { "VizorAutobuy", "TraitFarmer" } do
+    local old = guiParent:FindFirstChild(name)
+    if old then old:Destroy() end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "VizorAutobuy"
+gui.ResetOnSpawn = false
+
+local function create(class: string, parent: Instance, properties): any
+    local item = Instance.new(class)
+    for key, value in properties do (item :: any)[key] = value end
+    item.Parent = parent
+    return item
+end
+
+local function round(item: Instance, radius: number)
+    create("UICorner", item, { CornerRadius = UDim.new(0, radius) })
+end
+
+local WIDTH, HEIGHT, HEADER = 230, 298, 50
+local MIN_SCALE, MAX_SCALE = 0.6, 2
+local MIN_WIDTH, MAX_WIDTH = 180, 480
+local width = WIDTH
+local CYAN, PURPLE, PINK = Color3.fromRGB(0, 229, 255), Color3.fromRGB(150, 80, 255), Color3.fromRGB(255, 60, 170)
+local ROW, ROW_HOVER = Color3.fromRGB(24, 22, 38), Color3.fromRGB(38, 34, 60)
+local NEON = ColorSequence.new({ ColorSequenceKeypoint.new(0, CYAN), ColorSequenceKeypoint.new(0.5, PURPLE),
+    ColorSequenceKeypoint.new(1, PINK) })
+
+local frame = create("Frame", gui, { Size = UDim2.fromOffset(WIDTH, HEIGHT), Position = UDim2.fromOffset(20, 80),
+    BackgroundColor3 = Color3.new(1, 1, 1), Active = true, ClipsDescendants = true })
+round(frame, 16)
+create("UIGradient", frame, { Rotation = 90,
+    Color = ColorSequence.new(Color3.fromRGB(26, 20, 48), Color3.fromRGB(8, 8, 16)) })
+local scale = create("UIScale", frame, { Scale = 1 })
+local border = create("UIStroke", frame, { Color = Color3.new(1, 1, 1), Thickness = 2.5 })
+local borderGradient = create("UIGradient", border, { Color = NEON })
+
+local header = create("Frame", frame, { Size = UDim2.new(1, 0, 0, HEADER), BackgroundTransparency = 1,
+    Active = true })
+local title = create("TextLabel", header, { Size = UDim2.new(1, -100, 0, 24), Position = UDim2.fromOffset(14, 7),
+    BackgroundTransparency = 1, Text = "VIZOR", TextColor3 = Color3.new(1, 1, 1), TextSize = 23,
+    Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left })
+local titleGradient = create("UIGradient", title, { Color = NEON })
+create("TextLabel", header, { Size = UDim2.new(1, -100, 0, 12), Position = UDim2.fromOffset(15, 31),
+    BackgroundTransparency = 1, Text = "A U T O B U Y", TextColor3 = Color3.fromRGB(150, 145, 185), TextSize = 9,
+    Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left })
+local line = create("Frame", header, { Size = UDim2.new(1, -24, 0, 2), Position = UDim2.new(0, 12, 1, -2),
+    BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0 })
+create("UIGradient", line, { Color = NEON })
+
+local function headerButton(offset: number, text: string): any
+    local button = create("TextButton", header, { Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, offset, 0, 12),
+        BackgroundColor3 = ROW, Text = text, TextColor3 = Color3.new(1, 1, 1), TextSize = 16,
+        Font = Enum.Font.GothamBlack })
+    round(button, 7)
+    return button
+end
+local minimizeButton = headerButton(-34, "▲")
+
+local function addHover(button: any)
+    button.MouseEnter:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.12), { BackgroundColor3 = ROW_HOVER }):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.12), { BackgroundColor3 = ROW }):Play()
+    end)
+end
+
+local rows = { [38] = 60, [74] = 100, [110] = 140, [146] = 180 } -- old row positions to new ones
+
+local function toggle(y: number, name: string, onChange: (boolean) -> ()): (boolean) -> ()
+    local on = false
+    local button = create("TextButton", frame, { Size = UDim2.new(1, -20, 0, 34),
+        Position = UDim2.fromOffset(10, rows[y]), BackgroundColor3 = ROW, AutoButtonColor = false,
+        Text = "    " .. name, TextColor3 = Color3.fromRGB(235, 232, 255), TextSize = 13, Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left })
+    round(button, 10)
+    addHover(button)
+    local glow = create("UIStroke", button, { Color = CYAN, Thickness = 1.5, Transparency = 0.85,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    local track = create("Frame", button, { Size = UDim2.fromOffset(40, 20), Position = UDim2.new(1, -48, 0.5, -10),
+        BackgroundColor3 = Color3.fromRGB(62, 58, 84) })
+    round(track, 10)
+    local knob = create("Frame", track, { Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(2, 2),
+        BackgroundColor3 = Color3.new(1, 1, 1) })
+    round(knob, 8)
+    local function set(value: boolean)
+        on = value
+        local info = TweenInfo.new(0.2, Enum.EasingStyle.Back)
+        TweenService:Create(knob, info, { Position = UDim2.fromOffset(on and 22 or 2, 2) }):Play()
+        TweenService:Create(track, TweenInfo.new(0.2),
+            { BackgroundColor3 = on and PURPLE or Color3.fromRGB(62, 58, 84) }):Play()
+        TweenService:Create(glow, TweenInfo.new(0.2), { Transparency = on and 0 or 0.85 }):Play()
+    end
+    button.Activated:Connect(function()
+        set(not on)
+        onChange(on)
+    end)
+    return set
+end
+
+local setAutoBuy = toggle(38, "Auto Buy", function(on)
+    farming = on
+end)
+farming = true -- Auto Buy starts switched on
+setAutoBuy(true)
+toggle(74, "Anti-Ragdoll", function(on)
+    antiRagdoll = on
+    if not on then setRagdoll(false) end
+end)
+
+local statusLabel = create("TextLabel", frame, { Size = UDim2.new(1, -20, 0, 24), Position = UDim2.fromOffset(10, 264),
+    BackgroundTransparency = 1, Text = "● IDLE", TextColor3 = Color3.fromRGB(150, 145, 185), TextSize = 11,
+    Font = Enum.Font.GothamBlack })
+
+local function setScale(value: number)
+    scale.Scale = math.clamp(value, MIN_SCALE, MAX_SCALE)
+end
+-- drag the corner: sideways changes the width, up and down changes the size
+local grip = create("TextButton", frame, { Size = UDim2.fromOffset(18, 18), Position = UDim2.new(1, -19, 1, -19),
+    BackgroundTransparency = 1, Text = "◢", TextColor3 = CYAN, TextSize = 13, Font = Enum.Font.GothamBold,
+    ZIndex = 5 })
+local resizeInput, resizeStart, resizeScale, resizeWidth
+grip.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        resizeInput, resizeStart, resizeScale, resizeWidth = input, input.Position, scale.Scale, width
+    end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+    if not resizeInput then return end
+    if input == resizeInput or input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - resizeStart
+        width = math.clamp(resizeWidth + delta.X / resizeScale, MIN_WIDTH, MAX_WIDTH)
+        frame.Size = UDim2.fromOffset(width, HEIGHT)
+        setScale(resizeScale + delta.Y / HEIGHT)
+    end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input == resizeInput or input.UserInputType == Enum.UserInputType.MouseButton1 then resizeInput = nil end
+end))
+
+table.insert(connections, RunService.RenderStepped:Connect(function()
+    local turn = (os.clock() * 90) % 360
+    borderGradient.Rotation = turn
+    titleGradient.Offset = Vector2.new(math.sin(os.clock() * 2) * 0.3, 0)
+end))
+
+local minimized = false
+minimizeButton.Activated:Connect(function()
+    minimized = not minimized
+    minimizeButton.Text = minimized and "▼" or "▲"
+    grip.Visible = not minimized
+    TweenService:Create(frame, TweenInfo.new(0.25, Enum.EasingStyle.Quart),
+        { Size = UDim2.fromOffset(width, minimized and HEADER or HEIGHT) }):Play()
+end)
+
+local dragInput, dragStart, startPosition
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput, dragStart, startPosition = input, input.Position, frame.Position
+    end
+end)
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+    local isMouse = dragInput and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseMovement
+    if dragInput and (input == dragInput or isMouse) then
+        local delta = input.Position - dragStart
+        frame.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+    end
+end))
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+    if input == dragInput or (dragInput and input.UserInputType == dragInput.UserInputType
+        and input.UserInputType == Enum.UserInputType.MouseButton1) then
+        dragInput = nil
+    end
+end))
+
+local function canBuy(prompt): boolean
+    local root = character()
+    if not (farming or prompt == target) then return false end
+    -- the text check stops the spam if the same prompt turns into "Sell" or "Steal"
+    if not root or not prompt:IsDescendantOf(workspace) or not prompt.Enabled or not isBuyPrompt(prompt) then
+        return false
+    end
+    local position = promptPosition(prompt)
+    return position ~= nil and (position - root.Position).Magnitude <= prompt.MaxActivationDistance
+end
+
+-- BEGIN PRESS
+local function pressPrompt(prompt)
+    while canBuy(prompt) do
+        -- the hold and the presses start in the same frame: nothing waits for the hold to finish first
+        local releaseAt = os.clock() + prompt.HoldDuration
+        local held = true
+        prompt:InputHoldBegin()
+        if fireproximityprompt then
+            for press = 1, PRESSES_PER_BUY do
+                if not canBuy(prompt) then break end
+                if held and os.clock() >= releaseAt then
+                    held = false
+                    prompt:InputHoldEnd()
+                end
+                task.spawn(fireproximityprompt, prompt)
+                if press % PRESSES_PER_FRAME == 0 then task.wait() end
+            end
+        elseif canBuy(prompt) then
+            task.wait(math.max(releaseAt - os.clock(), 0))
+        end
+        if held then prompt:InputHoldEnd() end
+        task.wait()
+    end
+end
+-- END PRESS
+
+local function startPressing(prompt)
+    if busy[prompt] or not canBuy(prompt) then return end
+    busy[prompt] = true
+    task.spawn(function()
+        local success, message = pcall(pressPrompt, prompt)
+        if not success then warn("[vizor] buy failed:", message) end
+        busy[prompt] = nil
+    end)
+end
+
+-- A buy prompt is shortened and pressed the moment it appears, becomes enabled or turns into a buy prompt,
+-- without waiting for the next frame or the next scan.
+local function react(prompt)
+    if not isBuyPrompt(prompt) then return end
+    speedUpPrompt(prompt)
+    startPressing(prompt)
+end
+
+local function track(item: Instance)
+    if not item:IsA("ProximityPrompt") or promptSignals[item] then return end
+    prompts[item] = true
+    promptSignals[item] = {
+        item:GetPropertyChangedSignal("Enabled"):Connect(function() react(item) end),
+        item:GetPropertyChangedSignal("ActionText"):Connect(function() react(item) end),
+    }
+    react(item)
+end
+
+local function untrack(item: Instance)
+    local signals = promptSignals[item]
+    if not signals then return end
+    for _, signal in signals do signal:Disconnect() end
+    promptSignals[item] = nil
+    prompts[item] = nil
+end
+
+for _, item in workspace:GetDescendants() do track(item) end
+table.insert(connections, workspace.DescendantAdded:Connect(track))
+table.insert(connections, workspace.DescendantRemoving:Connect(untrack))
+
+local function buyNearby()
+    for prompt in prompts do
+        if not prompt:IsDescendantOf(workspace) then
+            prompts[prompt] = nil
+            continue
+        end
+        startPressing(prompt)
+    end
+end
+
+local function findBrainrots()
+    for prompt in prompts do
+        local model = prompt:FindFirstAncestorOfClass("Model")
+        if model and model:IsDescendantOf(workspace) and not Players:GetPlayerFromCharacter(model)
+            and isBuyPrompt(prompt) then
+            local size = model:GetExtentsSize()
+            if math.max(size.X, size.Y, size.Z) <= MAX_BRAINROT_SIZE then
+                local parts = {}
+                for _, part in model:GetDescendants() do
+                    if part:IsA("BasePart") then table.insert(parts, part) end
+                end
+                brainrots[model] = parts
+            end
+        end
+    end
+end
+
+local function passThroughBrainrots()
+    for model, parts in brainrots do
+        if not model:IsDescendantOf(workspace) then
+            brainrots[model] = nil
+            continue
+        end
+        for _, part in parts do
+            if part.CanCollide then
+                originalCollide[part] = true
+                part.CanCollide = false
+            end
+        end
+    end
+end
+
+local function restoreCollision()
+    for part in originalCollide do
+        part.CanCollide = true
+    end
+    table.clear(originalCollide)
+end
+
+local function parseMoney(text: string): (number?, boolean)
+    local clean = text:gsub("<.->", ""):gsub(",", "")
+    local number, suffix, rest = clean:match("%$%s*([%d%.]+)(%a*)(.*)")
+    local value, scale = tonumber(number), suffix and SUFFIXES[suffix:upper()]
+    if not value or not scale then return nil, false end
+    return value * scale, rest:match("^%s*/%s*s") ~= nil
+end
+
+local function isOpen(prompt): boolean
+    return prompt:IsDescendantOf(workspace) and prompt.Enabled and isBuyPrompt(prompt)
+end
+
+-- Income per second wins over price; nil when the Brainrot shows neither.
+local function valueOf(prompt, model: Model): (number?, boolean, string)
+    local texts = { prompt.ObjectText, prompt.ActionText }
+    for _, item in model:GetDescendants() do
+        if item:IsA("TextLabel") then table.insert(texts, item.Text) end
+    end
+    local best, bestIsIncome, bestText = nil, false, ""
+    for _, text in texts do
+        local value, isIncome = parseMoney(text)
+        if value and (not best or (isIncome and not bestIsIncome) or (isIncome == bestIsIncome and value > best)) then
+            best, bestIsIncome, bestText = value, isIncome, (text:gsub("<.->", ""))
+        end
+    end
+    return best, bestIsIncome, bestText
+end
+
+local function findBest()
+    local bestPrompt, bestModel, bestValue, bestIsIncome = nil, nil, 0, false
+    for prompt in prompts do
+        local model = prompt:FindFirstAncestorOfClass("Model")
+        if not model or not brainrots[model] or not isOpen(prompt) then continue end
+        local value, isIncome = valueOf(prompt, model)
+        if value and ((isIncome and not bestIsIncome) or (isIncome == bestIsIncome and value > bestValue)) then
+            bestPrompt, bestModel, bestValue, bestIsIncome = prompt, model, value, isIncome
+        end
+    end
+    return bestPrompt, bestModel
+end
+
+local function followSpeed(brainrotSpeed: number, gap: number): number
+    return math.max(brainrotSpeed + math.max(gap - 3, 0) * 2, 1)
+end
+
+-- BEGIN BROOM
+local function nameHasAllWords(name, words)
+    if type(name) ~= "string" then return false end
+    local lower = name:lower()
+    for _, word in ipairs(words) do
+        if not lower:find(word, 1, true) then return false end
+    end
+    return true
+end
+
+-- Tool attribute FlightSpeed wins, else 60 * (SpeedMultiplier or the default multiplier).
+local function broomSpeed(flightSpeedAttr, multiplierAttr, defaultMultiplier)
+    local speed = tonumber(flightSpeedAttr)
+    if speed and speed > 0 then return speed end
+    local multiplier = tonumber(multiplierAttr)
+    if not (multiplier and multiplier > 0) then multiplier = defaultMultiplier end
+    return 60 * multiplier
+end
+
+-- Speed toward a target: capped at maxSpeed and never more than closes 65% of the remaining distance in one
+-- frame, so the broom slows down on arrival without overshooting and still follows a moving target.
+local function approachSpeed(distance, maxSpeed, dt)
+    return math.min(maxSpeed, distance * 0.65 / math.max(dt, 1 / 240))
+end
+-- END BROOM
+
+-- Broom flight, taken from the other script: Activate the equipped broom until the server makes the movers
+-- FlightHold / FlightPower / FlightSpin in the HumanoidRootPart, then steer FlightPower and FlightSpin.
+local MOVER_NAMES = { "FlightHold", "FlightPower", "FlightSpin" }
+
+local function findTool(words)
+    for _, place in { me.Character, me:FindFirstChildOfClass("Backpack") } do
+        for _, tool in place:GetChildren() do
+            if tool:IsA("Tool") and (nameHasAllWords(tool.Name, words) or nameHasAllWords(tool.ToolTip, words)) then
+                return tool
+            end
+        end
+    end
+    return nil
+end
+
+local function toolNames(): string
+    local names = {}
+    for _, place in { me.Character, me:FindFirstChildOfClass("Backpack") } do
+        for _, tool in place:GetChildren() do
+            if tool:IsA("Tool") then table.insert(names, string.format("%q", tool.Name)) end
+        end
+    end
+    return if #names > 0 then table.concat(names, ", ") else "none"
+end
+
+local function getMovers(root)
+    local hold = root:FindFirstChild("FlightHold")
+    local power = root:FindFirstChild("FlightPower")
+    local spin = root:FindFirstChild("FlightSpin")
+    if hold and power and spin then return hold, power, spin end
+    return nil
+end
+
+local function mountBroom(id: number, tool): (boolean, string?)
+    mountedBy = id
+    local started, lastActivate = os.clock(), -math.huge
+    while id == flyId and os.clock() - started < BROOM_MOUNT_SECONDS do
+        local root, humanoid = character()
+        if not root then return false, "no character" end
+        if getMovers(root) and tool.Parent == me.Character then return true end
+        if tool.Parent ~= me.Character then pcall(function() humanoid:EquipTool(tool) end) end
+        if tool.Parent == me.Character and tool.Enabled ~= false and os.clock() - lastActivate > 0.25 then
+            pcall(function() tool:Activate() end)
+            lastActivate = os.clock()
+        end
+        RunService.Heartbeat:Wait()
+    end
+    local root = character()
+    if root and getMovers(root) and tool.Parent == me.Character then return true end
+    return false, "the flight movers did not appear within " .. BROOM_MOUNT_SECONDS .. " s"
+end
+
+-- Characters and Brainrots move and are targets, so they do not count as obstacles.
+local function obstacleParams()
+    local ignore = {}
+    for _, player in Players:GetPlayers() do
+        if player.Character then table.insert(ignore, player.Character) end
+    end
+    for model in brainrots do table.insert(ignore, model) end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    params.RespectCanCollide = true
+    return params
+end
+
+local detour, detourUntil = nil, 0
+
+-- The wanted direction if it is free, otherwise the first free one over or beside the obstacle.
+local function avoid(position: Vector3, wanted: Vector3, length: number): Vector3
+    if length < 1 then return wanted end
+    local params = obstacleParams()
+    local function free(direction: Vector3): boolean
+        return workspace:Spherecast(position, AVOID_RADIUS, direction * length, params) == nil
+    end
+    if detour and os.clock() < detourUntil and free(detour) then return detour end
+    detour = nil
+    if free(wanted) then return wanted end
+    local flat = Vector3.new(wanted.X, 0, wanted.Z)
+    flat = if flat.Magnitude > 0.01 then flat.Unit else Vector3.xAxis
+    local function over(degrees: number): Vector3
+        local angle = math.rad(degrees)
+        return flat * math.cos(angle) + Vector3.yAxis * math.sin(angle)
+    end
+    local function beside(degrees: number): Vector3
+        return CFrame.Angles(0, math.rad(degrees), 0):VectorToWorldSpace(flat)
+    end
+    for _, direction in { over(35), beside(40), beside(-40), over(65), beside(80), beside(-80),
+        Vector3.yAxis, beside(125), beside(-125) } do
+        if free(direction) then
+            detour, detourUntil = direction, os.clock() + AVOID_SECONDS
+            return direction
+        end
+    end
+    return Vector3.yAxis
+end
+
+-- Steers the game's own FlightPower (BodyVelocity) and FlightSpin (BodyGyro). Called on PreSimulation, so the
+-- write lands after the game's own Heartbeat write and before physics reads it (same as the other script).
+local function steer(root, goal: Vector3, dt: number)
+    local hold, power, spin = getMovers(root)
+    if not hold then return end
+    local delta = goal - root.Position
+    local distance = delta.Magnitude
+    pcall(function()
+        hold.MaxForce = Vector3.zero
+        power.MaxForce = Vector3.new(power.P, power.P, power.P) * 100
+        if distance < 0.05 then
+            power.Velocity = Vector3.zero
+            return
+        end
+        local wanted = delta.Unit
+        local flat = Vector3.new(delta.X, 0, delta.Z)
+        local climb = goal.Y + CRUISE_HEIGHT - root.Position.Y
+        if flat.Magnitude > CRUISE_DISTANCE and climb > 3 then
+            wanted = (flat.Unit * 10 + Vector3.yAxis * math.min(climb, 20)).Unit
+        end
+        local speed = approachSpeed(distance, flightSpeed, dt)
+        -- looks a quarter second ahead, never past the target itself
+        local look = math.min(math.max(speed * 0.25, 10), distance - AVOID_RADIUS - 1)
+        local direction = avoid(root.Position, wanted, look)
+        local heading = Vector3.new(direction.X, 0, direction.Z)
+        if heading.Magnitude > 0.05 then spin.CFrame = CFrame.new(Vector3.zero, heading) end
+        power.Velocity = direction * speed
+    end)
+end
+
+-- Destroys the movers, clears Sit/PlatformStand and puts the broom back in the backpack.
+local function dismountBroom()
+    local root, humanoid = character()
+    if root then
+        local _, power = getMovers(root)
+        if power then pcall(function() power.Velocity = Vector3.zero end) end
+        for _, name in MOVER_NAMES do
+            local mover = root:FindFirstChild(name)
+            if mover then pcall(mover.Destroy, mover) end
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+    end
+    if humanoid then
+        pcall(function()
+            if humanoid.Sit then humanoid.Sit = false end
+            if humanoid.PlatformStand then humanoid.PlatformStand = false end
+        end)
+    end
+    local backpack = me:FindFirstChildOfClass("Backpack")
+    local tool = findTool(BROOM_WORDS)
+    if backpack and tool and tool.Parent == me.Character then pcall(function() tool.Parent = backpack end) end
+end
+
+-- Dismounts only if this run is the one that mounted; a newer run that mounted since keeps its flight.
+local function releaseBroom(id: number)
+    if mountedBy ~= id then return end
+    mountedBy = nil
+    dismountBroom()
+end
+
+-- Mounts again after a hit knocked the player off. Waits while ragdolled.
+local lastRemount = 0
+
+local function remount(id: number): boolean
+    if isDown() or os.clock() - lastRemount < 0.5 then return false end
+    lastRemount = os.clock()
+    local root = character()
+    local tool = findTool(BROOM_WORDS)
+    if not root or not tool then return false end
+    for _, name in MOVER_NAMES do
+        local mover = root:FindFirstChild(name)
+        if mover then mover:Destroy() end
+    end
+    if not mountBroom(id, tool) then return false end
+    flightSpeed = BROOM_SPEED or broomSpeed(tool:GetAttribute("FlightSpeed"),
+        tool:GetAttribute("SpeedMultiplier"), BROOM_DEFAULT_MULTIPLIER)
+    return true
+end
+
+local function isFlying(): boolean
+    local root = character()
+    local tool = findTool(BROOM_WORDS)
+    return root ~= nil and tool ~= nil and tool.Parent == me.Character and getMovers(root) ~= nil
+end
+
+local JUMP_LOCK_DISTANCE = 10 -- horizontal studs; closer than this the hovering takes over
+local HEIGHT_SMOOTHING = 3 -- per second; lower evens out more of the Brainrot's up and down movement (uncalibrated)
+local CARRY_SMOOTHING = 8 -- per second; lower gives a softer forward movement (uncalibrated)
+
+local HOP_LIFT = 1 -- studs between the feet and the top of the Brainrot (uncalibrated)
+local MIN_TOP = 4 -- the top is never taken as lower than this above the model's centre (assumed)
+
+-- Highest visible point of the Brainrot. The drawn figure may be a separate model, so small visible parts
+-- in a narrow column over the centre count too.
+local function topOf(model: Model): number
+    local centre = model:GetBoundingBox().Position
+    local ignore = {}
+    for _, player in Players:GetPlayers() do
+        if player.Character then table.insert(ignore, player.Character) end
+    end
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local parts = workspace:GetPartBoundsInBox(CFrame.new(centre + Vector3.new(0, 10, 0)), Vector3.new(4, 24, 4), params)
+    for _, part in model:GetDescendants() do
+        if part:IsA("BasePart") then table.insert(parts, part) end
+    end
+    local top = centre.Y + MIN_TOP
+    for _, part in parts do
+        local frame, size = part.CFrame, part.Size
+        if part.Transparency < 1 and math.max(size.X, size.Y, size.Z) <= MAX_BRAINROT_SIZE then
+            local half = (math.abs(frame.RightVector.Y) * size.X + math.abs(frame.UpVector.Y) * size.Y
+                + math.abs(frame.LookVector.Y) * size.Z) / 2
+            top = math.max(top, part.Position.Y + half)
+        end
+    end
+    return top
+end
+
+local hoverModel, hoverY, hoverAt = nil, 0, 0
+
+-- Where the HumanoidRootPart should hover: at a steady height just over the Brainrot.
+local function hopGoal(model: Model): (Vector3, number)
+    local root, humanoid = character()
+    local height = 3
+    if root and humanoid.RigType == Enum.HumanoidRigType.R15 then
+        height = humanoid.HipHeight + root.Size.Y / 2
+    end
+    local centre = model:GetBoundingBox().Position
+    local lowest = topOf(model) + HOP_LIFT + height
+    local now = os.clock()
+    if hoverModel ~= model or now - hoverAt > 0.5 then
+        hoverY = lowest
+    else
+        hoverY += (lowest - hoverY) * math.min((now - hoverAt) * HEIGHT_SMOOTHING, 1)
+    end
+    hoverModel, hoverAt = model, now
+    return Vector3.new(centre.X, hoverY, centre.Z), hoverY
+end
+
+local function isAbove(root, goal: Vector3): boolean
+    return Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z).Magnitude <= JUMP_LOCK_DISTANCE
+        and math.abs(goal.Y - root.Position.Y) <= 40
+end
+
+-- Follows the goal with the broom's own velocity. The character is never moved by CFrame.
+local lastHopGoal, lastHopAt = nil, 0
+local hopCarry = Vector3.zero
+
+local function hop(root, goal: Vector3)
+    local hold, power, spin = getMovers(root)
+    if not hold then return end
+    local now = os.clock()
+    if lastHopGoal and now - lastHopAt < 0.2 then
+        local moved = goal - lastHopGoal
+        local raw = Vector3.new(moved.X, 0, moved.Z) / math.max(now - lastHopAt, 1 / 240)
+        hopCarry = hopCarry:Lerp(raw, math.min((now - lastHopAt) * CARRY_SMOOTHING, 1))
+    else
+        hopCarry = Vector3.zero
+    end
+    lastHopGoal, lastHopAt = goal, now
+    hold.MaxForce = Vector3.zero
+    local velocity = hopCarry + (goal - root.Position) * 8
+    if velocity.Magnitude > 80 then velocity = velocity.Unit * 80 end
+    power.MaxForce = Vector3.new(power.P, power.P, power.P) * 100
+    power.Velocity = velocity
+    -- faces the way the Brainrot is going; keeps the current heading while it stands still
+    local look = if hopCarry.Magnitude > 1 then hopCarry else root.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+    if flat.Magnitude > 0.05 then spin.CFrame = CFrame.new(Vector3.zero, flat) end
+end
+
+local function flyAndBuy(id: number, model: Model, prompt): boolean
+    local reportedReach = false
+    local deadline = nil
+    local near = false
+    local dt = 1 / 60
+    local giveUp = os.clock() + FLY_TIMEOUT
+    while id == flyId and os.clock() < giveUp do
+        if not isOpen(prompt) then return near end -- closed while in reach = bought
+        local root = character()
+        local position = promptPosition(prompt)
+        if not root or not position then return false end
+        local distance = (position - root.Position).Magnitude
+        if isFlying() then
+            local goal, lowest = hopGoal(model)
+            local highest = position.Y + math.max(prompt.MaxActivationDistance - 1, 0)
+            if lowest > highest and not reportedReach then
+                reportedReach = true
+                warn(string.format("[vizor] buy prompt out of reach from the top: prompt y=%.1f reach=%.1f top goal y=%.1f",
+                    position.Y, prompt.MaxActivationDistance, lowest))
+            end
+            goal = Vector3.new(goal.X, math.min(goal.Y, highest), goal.Z)
+            if isAbove(root, goal) then
+                hop(root, goal)
+            else
+                steer(root, goal, dt)
+            end
+        else
+            remount(id)
+        end
+        near = distance <= prompt.MaxActivationDistance + 5
+        if distance <= prompt.MaxActivationDistance then
+            deadline = deadline or os.clock() + BUY_TIMEOUT
+            if os.clock() > deadline then return false end
+            startPressing(prompt)
+        else
+            deadline = nil
+        end
+        dt = RunService.PreSimulation:Wait()
+    end
+    return false
+end
+
+-- Escorts the bought Brainrot on the broom while guarding; walks only if the broom cannot be mounted.
+local function follow(id: number, model: Model, prompt, normalSpeed: number)
+    local last = model:GetPivot().Position
+    local speed = 0
+    local dt = 1 / 60
+    while id == flyId and model:IsDescendantOf(workspace) do
+        local root, humanoid = character()
+        if not root then break end
+        local position = model:GetPivot().Position
+        local moved = Vector3.new(position.X - last.X, 0, position.Z - last.Z).Magnitude / dt
+        last = position
+        speed += (moved - speed) * math.min(dt * 5, 1)
+        local gap = Vector3.new(position.X - root.Position.X, 0, position.Z - root.Position.Z).Magnitude
+        local goal = hopGoal(model)
+        local mounted = isFlying() or remount(id)
+        if mounted and isAbove(root, goal) then
+            hop(root, goal)
+        elseif mounted then
+            steer(root, goal, dt)
+        elseif not isDown() then
+            humanoid.WalkSpeed = math.min(followSpeed(speed, gap), math.max(RUN_SPEED, normalSpeed))
+            humanoid:MoveTo(position)
+        end
+        dt = RunService.PreSimulation:Wait()
+    end
+    warn("[vizor] follow ended: " .. (if id ~= flyId then "stopped or respawned"
+        elseif not model:IsDescendantOf(workspace) then "the Brainrot model left the workspace"
+        else "no living character"))
+    releaseBroom(id)
+    local root, humanoid = character()
+    if root then
+        humanoid.WalkSpeed = normalSpeed
+        humanoid:MoveTo(root.Position)
+    end
+end
+
+local function runFly(id: number)
+    findBrainrots()
+    local prompt, model = findBest()
+    if not prompt or not model then
+        warn("[vizor] fly: found no Brainrot with a readable $ value")
+        return
+    end
+    local broom = findTool(BROOM_WORDS)
+    if not broom then
+        warn("[vizor] fly: no Witch's Broom found, tools seen: " .. toolNames())
+        return
+    end
+    local mounted, why = mountBroom(id, broom)
+    if id ~= flyId then
+        releaseBroom(id)
+        return
+    end
+    if mounted then
+        flightSpeed = BROOM_SPEED or broomSpeed(broom:GetAttribute("FlightSpeed"),
+            broom:GetAttribute("SpeedMultiplier"), BROOM_DEFAULT_MULTIPLIER)
+    else
+        warn("[vizor] fly: could not mount the broom (" .. tostring(why) .. ")")
+    end
+    if not mounted then
+        releaseBroom(id)
+        return
+    end
+    target = prompt
+    print("[vizor] fly target:", model.Name, string.format("broom %.0f studs/s", flightSpeed))
+    local _, runner = character()
+    if not runner then return end
+    local normalSpeed = runner.WalkSpeed
+    local bought = flyAndBuy(id, model, prompt)
+    if id == flyId then target = nil end
+    -- after a buy the broom stays mounted for the escort
+    if not bought then releaseBroom(id) end
+    if bought and id == flyId then
+        guarding = true
+        follow(id, model, prompt, normalSpeed)
+        if id == flyId then endGuard() end
+    elseif id == flyId then
+        warn("[vizor] fly: could not buy the target")
+    end
+end
+
+local function stopFly()
+    flyId += 1
+    target = nil
+    endGuard()
+end
+
+local flying = false
+
+local function startFly()
+    stopFly()
+    local id = flyId
+    flying = true
+    task.spawn(function()
+        local success, message = pcall(runFly, id)
+        if not success then warn("[vizor] fly error:", message) end
+        releaseBroom(id)
+        if id == flyId then
+            flying = false
+            target = nil
+            endGuard()
+        end
+    end)
+end
+
+-- the key is chosen by clicking the button and pressing a key; Escape keeps the old one
+local flyKey = Enum.KeyCode.G
+local choosingKey = false
+
+local keyButton = create("TextButton", frame, { Size = UDim2.new(1, -20, 0, 34), Position = UDim2.fromOffset(10, 222),
+    BackgroundColor3 = ROW, AutoButtonColor = false, TextColor3 = CYAN, TextSize = 12,
+    Font = Enum.Font.GothamBlack })
+round(keyButton, 10)
+addHover(keyButton)
+create("UIStroke", keyButton, { Color = PINK, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+
+local function showKey()
+    keyButton.Text = if choosingKey then "Press a key..." else "Fly to best key: " .. flyKey.Name
+end
+showKey()
+
+keyButton.Activated:Connect(function()
+    choosingKey = true
+    showKey()
+end)
+
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if choosingKey then
+        if input.KeyCode ~= Enum.KeyCode.Escape then flyKey = input.KeyCode end
+        choosingKey = false
+        showKey()
+        return
+    end
+    -- processed is true while typing in chat
+    if processed or input.KeyCode ~= flyKey then return end
+    if flying then
+        flying = false
+        stopFly()
+    else
+        startFly()
+    end
+end))
+
+-- While flying, only the standing and tool-holding animations play, so the broom looks held, not ridden.
+local function holdPose()
+    local root, humanoid = character()
+    if not root or not mountedBy or not getMovers(root) then return end
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if not animator then return end
+    local allowed = {}
+    local animate = me.Character:FindFirstChild("Animate")
+    for _, place in { animate, findTool(GUMMY_WORDS) } do
+        for _, item in place:GetDescendants() do
+            if item:IsA("Animation") and not (item.Parent and item.Parent.Name == "sit") then
+                allowed[item.AnimationId] = true
+            end
+        end
+    end
+    for _, track in animator:GetPlayingAnimationTracks() do
+        if track.Animation and not allowed[track.Animation.AnimationId] then track:Stop(0) end
+    end
+end
+
+table.insert(connections, RunService.Stepped:Connect(function()
+    local success, message = pcall(holdPose)
+    if not success then warn("[vizor] pose error:", message) end
+end))
+
+-- Admin panel presses, from Base Protector by xxo (same path as Funhub)
+local function pressBtn(b)
+    if not b or not b.Parent then return false end
+    if type(getconnections) == "function" then
+        for _, signal in ipairs({ b.Activated, b.MouseButton1Click }) do
+            local ok, list = pcall(getconnections, signal)
+            if ok and type(list) == "table" then
+                for _, conn in ipairs(list) do
+                    local fired, handled = pcall(function()
+                        if conn.Enabled == false then return false end
+                        if type(conn.Fire) == "function" then conn:Fire() return true end
+                        if type(conn.Function) == "function" then conn.Function() return true end
+                        return false
+                    end)
+                    if fired and handled then return true end
+                end
+            end
+        end
+    end
+    if type(firesignal) == "function" then
+        return (pcall(firesignal, b.MouseButton1Click))
+    end
+    return false
+end
+
+local function getAdminPanel()
+    local playerGui = me:FindFirstChild("PlayerGui")
+    local screen = playerGui and playerGui:FindFirstChild("AdminPanel")
+    return screen and screen:FindFirstChild("AdminPanel")
+end
+
+local function isSkipped(name)
+    for _, word in ADMIN_SKIP do
+        if name:find(word, 1, true) then return true end
+    end
+    return false
+end
+
+-- every command button in the panel, so no command names are hardcoded
+local function commandButtons(panel)
+    local content = panel:FindFirstChild("Content")
+    local scope = content and content:FindFirstChild("ScrollingFrame")
+    if not scope then return {} end
+    local list = {}
+    for _, b in scope:GetDescendants() do
+        if b:IsA("GuiButton") and b.Name ~= "Template" then
+            local label = b:FindFirstChild("Command")
+            local name = if label and label:IsA("TextLabel") then label.Text else b.Name
+            name = name:lower():gsub("^%s*;", ""):match("^%s*(.-)%s*$")
+            if name ~= "" and not isSkipped(name) then
+                table.insert(list, { name = name, button = b })
+            end
+        end
+    end
+    return list
+end
+
+local function findPlayerButton(panel, player)
+    local profiles = panel:FindFirstChild("Profiles")
+    local scope = profiles and (profiles:FindFirstChild("ScrollingFrame") or profiles) or panel
+    local function matches(text)
+        return text == player.Name or text == player.DisplayName
+    end
+    for _, b in ipairs(scope:GetDescendants()) do
+        if b:IsA("GuiButton") and b.Name ~= "Template" then
+            if b.Name == tostring(player.UserId) or b.Name == player.Name
+                or tonumber(b:GetAttribute("UserId")) == player.UserId then return b end
+            if b:IsA("TextButton") and matches(b.Text) then return b end
+            for _, label in ipairs(b:GetDescendants()) do
+                if label:IsA("TextLabel") and matches(label.Text) then return b end
+            end
+        end
+    end
+    return nil
+end
+
+local function fireAdminCmd(panel, cmdButton, player)
+    local was = panel.Visible
+    panel.Visible = true
+    local done = false
+    if pressBtn(cmdButton) then
+        task.wait(0.03)
+        local playerButton = findPlayerButton(panel, player)
+        if playerButton then
+            done = pressBtn(playerButton)
+            task.wait(0.03)
+        end
+    end
+    panel.Visible = was
+    return done
+end
+
+local defending, attacking = false, false
+local commanding = false
+local commandedPlayer = nil -- gets no one else commanded until this player has left NEAR_RADIUS
+
+local function distanceTo(player): number?
+    local root = character()
+    local other = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    if not root or not other then return nil end
+    return (other.Position - root.Position).Magnitude
+end
+
+-- closest player inside NEAR_RADIUS who is not an ally
+local function findIntruder()
+    local best, bestDistance = nil, NEAR_RADIUS
+    for _, player in Players:GetPlayers() do
+        if player == me or FRIENDS[player.Name] then continue end
+        if TEAM_NAME and player.Team and player.Team.Name == TEAM_NAME then continue end
+        local distance = distanceTo(player)
+        if distance and distance <= bestDistance then
+            best, bestDistance = player, distance
+        end
+    end
+    return best
+end
+
+-- one player at a time: two runs at once would mix up the panel clicks
+local function defend()
+    if commandedPlayer then
+        local distance = distanceTo(commandedPlayer)
+        if commandedPlayer.Parent == Players and distance and distance <= NEAR_RADIUS then return end
+        -- without our own character the distance is unknown, so the lock is kept
+        if not character() then return end
+        commandedPlayer = nil
+    end
+    if commanding then return end
+    local player = findIntruder()
+    if not player then return end
+    commanding = true
+    commandedPlayer = player
+    task.spawn(function()
+        local success, message = pcall(function()
+            local panel = getAdminPanel()
+            local commands = panel and commandButtons(panel) or {}
+            if #commands == 0 then
+                warn("[vizor] no command buttons found in the admin panel")
+                return
+            end
+            for _, command in commands do
+                if not (defending and guarding) then break end
+                if not fireAdminCmd(panel, command.button, player) then
+                    warn("[vizor] admin command failed: " .. command.name)
+                end
+                task.wait(ADMIN_COMMAND_DELAY)
+            end
+        end)
+        if not success then warn("[vizor] defense error:", message) end
+        commanding = false
+    end)
+end
+
+local lastHit, warnedNoGummy = 0, false
+
+local function swingGummy()
+    -- wait while the broom is still being mounted
+    if (mountedBy and not isFlying()) or isDown() or os.clock() - lastHit < HIT_INTERVAL then return end
+    local _, humanoid = character()
+    if not humanoid then return end
+    lastHit = os.clock()
+    local tool = findTool(GUMMY_WORDS)
+    if not tool then
+        if not warnedNoGummy then
+            warnedNoGummy = true
+            warn("[vizor] no gummy bear found, tools seen: " .. toolNames())
+        end
+        return
+    end
+    warnedNoGummy = false
+    if tool.Parent ~= me.Character then
+        -- EquipTool would put the broom away, so a second tool is parented to the character directly
+        if mountedBy then tool.Parent = me.Character else humanoid:EquipTool(tool) end
+    end
+    if tool.Parent == me.Character and tool.Enabled then tool:Activate() end
+end
+
+toggle(110, "Admin Defense", function(on)
+    defending = on
+end)
+toggle(146, "Auto Hit", function(on)
+    attacking = on
+    if on then
+        warnedNoGummy = false
+        return
+    end
+    local _, humanoid = character()
+    local tool = humanoid and findTool(GUMMY_WORDS)
+    if tool and tool.Parent == me.Character then humanoid:UnequipTools() end
+end)
+
+endGuard = function()
+    local wasGuarding = guarding
+    guarding = false
+    if not wasGuarding then return end
+    local _, humanoid = character()
+    local tool = humanoid and findTool(GUMMY_WORDS)
+    if tool and tool.Parent == me.Character then humanoid:UnequipTools() end
+end
+table.insert(connections, me.CharacterAdded:Connect(function()
+    flyId += 1
+    target = nil
+    endGuard()
+    flying = false
+    reportedRagdoll = false
+    task.delay(1, rememberJoints)
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if not (guarding and defending) then commandedPlayer = nil end
+    if not guarding then return end
+    if defending then
+        local success, message = pcall(defend)
+        if not success then warn("[vizor] defense error:", message) end
+    end
+    if attacking then
+        local success, message = pcall(swingGummy)
+        if not success then warn("[vizor] hit error:", message) end
+    end
+end))
+
+table.insert(connections, game:GetService("ProximityPromptService").PromptShown:Connect(function(prompt)
+    if not isBuyPrompt(prompt) then return end
+    prompts[prompt] = true
+    speedUpPrompt(prompt)
+    startPressing(prompt)
+end))
+
+-- Stepped runs before physics, so a Humanoid cannot turn collision back on first
+table.insert(connections, RunService.Stepped:Connect(passThroughBrainrots))
+
+-- anti-ragdoll runs before physics as well as after it, so a hit is cancelled within the same frame
+local function protect()
+    if not antiRagdoll then return end
+    local success, message = pcall(function()
+        recover()
+        shield()
+    end)
+    if not success then warn("[vizor] anti-ragdoll error:", message) end
+end
+table.insert(connections, RunService.Stepped:Connect(protect))
+
+-- Every frame, right after the character has moved: press whatever has just come into reach.
+-- (Prompts that turn enabled or into buy prompts are already handled by their own signals.)
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if not farming then return end
+    local success, message = pcall(buyNearby)
+    if not success then warn("[vizor] buy loop error:", message) end
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local root, humanoid = character()
+    if not root then return end
+    protect()
+end))
+
+local deadHumanoid = nil
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    local text, color = "● IDLE", Color3.fromRGB(150, 145, 185)
+    if guarding then
+        text, color = "● GUARDING", PINK
+    elseif flying then
+        text, color = "● FLYING TO BEST", CYAN
+    end
+    statusLabel.Text, statusLabel.TextColor3 = text, color
+    local model = me.Character
+    local humanoid = model and model:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health <= 0 and deadHumanoid ~= humanoid then
+        deadHumanoid = humanoid
+        local root = model:FindFirstChild("HumanoidRootPart")
+        warn(string.format("[vizor] died: status=%s antiRagdoll=%s position=%s", text, tostring(antiRagdoll),
+            tostring(root and root.Position)))
+    end
+end))
+
+-- running the script again removes the old window and stops the old copy
+gui.Destroying:Connect(function()
+    farming, antiRagdoll, defending, attacking = false, false, false, false
+    guarding = false
+    flyId += 1
+    target = nil
+    mountedBy = nil
+    dismountBroom()
+    setRagdoll(false)
+    restoreHoldDurations()
+    restoreCollision()
+    for _, connection in connections do connection:Disconnect() end
+    for _, signals in promptSignals do
+        for _, signal in signals do signal:Disconnect() end
+    end
+    table.clear(promptSignals)
+end)
+gui.Parent = guiParent
+scale.Scale = MIN_SCALE
+TweenService:Create(scale, TweenInfo.new(0.35, Enum.EasingStyle.Back), { Scale = 1 }):Play()
+
+task.spawn(function()
+    local nextScan = 0
+    while gui.Parent do
+        local success, message = pcall(function()
+            if os.clock() >= nextScan then
+                nextScan = os.clock() + SCAN_SECONDS
+                speedUpBuyPrompts()
+                findBrainrots()
+            end
+        end)
+        if not success then warn("[vizor] loop error:", message) end
+        task.wait()
+    end
+end)
